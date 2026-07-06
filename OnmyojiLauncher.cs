@@ -898,10 +898,13 @@ internal static class Program
         private readonly int count;
         private readonly List<int> processIds;
         private readonly Timer timer;
+        private readonly Timer restoreTimer;
         private HotKeyWindow toggleHotKeyWindow;
         private readonly NotifyIcon notifyIcon;
         private List<IntPtr> handles;
         private List<IntPtr> hiddenHandles;
+        private Dictionary<IntPtr, Rect> hiddenRects;
+        private Dictionary<IntPtr, Rect> pendingRestoreRects;
         private bool hidden;
 
         public OnmyojiContext(AppConfig config, IEnumerable<Process> processes, int count)
@@ -916,11 +919,20 @@ internal static class Program
                 .Where(handle => handle != IntPtr.Zero)
                 .ToList();
             hiddenHandles = new List<IntPtr>();
+            hiddenRects = new Dictionary<IntPtr, Rect>();
+            pendingRestoreRects = new Dictionary<IntPtr, Rect>();
 
             ApplyLayout();
 
             RegisterToggleHotKey();
             notifyIcon = CreateNotifyIcon();
+
+            restoreTimer = new Timer { Interval = 400 };
+            restoreTimer.Tick += delegate
+            {
+                restoreTimer.Stop();
+                ReapplyPendingRestoreRects();
+            };
 
             timer = new Timer { Interval = 2000 };
             timer.Tick += delegate
@@ -939,6 +951,8 @@ internal static class Program
             {
                 timer.Stop();
                 timer.Dispose();
+                restoreTimer.Stop();
+                restoreTimer.Dispose();
                 if (toggleHotKeyWindow != null)
                 {
                     toggleHotKeyWindow.Dispose();
@@ -1030,15 +1044,26 @@ internal static class Program
                 foreach (IntPtr handle in hiddenHandles.Where(handle => handle != IntPtr.Zero && NativeMethods.IsWindow(handle)))
                 {
                     NativeMethods.ShowWindow(handle, 8);
+
+                    Rect rect;
+
+                    if (hiddenRects.TryGetValue(handle, out rect))
+                    {
+                        NativeMethods.MoveWindow(handle, rect.X, rect.Y, rect.Width, rect.Height, true);
+                    }
                 }
 
                 hiddenHandles.Clear();
+                pendingRestoreRects = new Dictionary<IntPtr, Rect>(hiddenRects);
+                hiddenRects.Clear();
                 hidden = false;
-                ApplyLayout();
+                restoreTimer.Stop();
+                restoreTimer.Start();
                 return;
             }
 
             hiddenHandles = GetRelatedWindowHandles();
+            hiddenRects = CaptureWindowRects(hiddenHandles);
 
             if (hiddenHandles.Count == 0)
             {
@@ -1088,6 +1113,42 @@ internal static class Program
             }
 
             return relatedHandles;
+        }
+
+        private static Dictionary<IntPtr, Rect> CaptureWindowRects(IEnumerable<IntPtr> targetHandles)
+        {
+            var result = new Dictionary<IntPtr, Rect>();
+
+            foreach (IntPtr handle in targetHandles)
+            {
+                NativeMethods.RECT nativeRect;
+
+                if (handle != IntPtr.Zero &&
+                    NativeMethods.IsWindow(handle) &&
+                    NativeMethods.GetWindowRect(handle, out nativeRect))
+                {
+                    result[handle] = new Rect(
+                        nativeRect.Left,
+                        nativeRect.Top,
+                        nativeRect.Right - nativeRect.Left,
+                        nativeRect.Bottom - nativeRect.Top);
+                }
+            }
+
+            return result;
+        }
+
+        private void ReapplyPendingRestoreRects()
+        {
+            foreach (KeyValuePair<IntPtr, Rect> entry in pendingRestoreRects)
+            {
+                if (entry.Key != IntPtr.Zero && NativeMethods.IsWindow(entry.Key))
+                {
+                    NativeMethods.MoveWindow(entry.Key, entry.Value.X, entry.Value.Y, entry.Value.Width, entry.Value.Height, true);
+                }
+            }
+
+            pendingRestoreRects.Clear();
         }
 
         private void ApplyLayout()
